@@ -1,4 +1,6 @@
-# 🔬 Local Data Analyst Agent
+# Local Data Analyst Agent
+
+![CI](https://github.com/ibtihel85/Data-Analyst-Agent/actions/workflows/ci.yml/badge.svg)
 
 A **100% local, CPU-only, open-source** data analyst agent powered by:
 - **Ollama** for local LLM inference (no cloud, no API keys)
@@ -48,15 +50,15 @@ User Query  (CLI  or  POST /chat)
 ### Project Structure
 
 ```
-local-data-analyst/
+Data-Analyst-Agent/
 ├── orchestrator.py          ← main CLI entry point / agent loop
-├── api.py                   ← FastAPI REST API (NEW)
-├── ingest.py                ← document ingestion CLI for RAG (NEW)
+├── api.py                   ← FastAPI REST API
+├── ingest.py                ← document ingestion CLI for RAG
 ├── config.py                ← all settings (reads .env)
 ├── requirements.txt
 ├── .env.example
-├── Dockerfile               ← production container (NEW)
-├── docker-compose.yml       ← Ollama + agent in one command (NEW)
+├── Dockerfile               ← production container
+├── docker-compose.yml       ← Ollama + agent in one command
 │
 ├── llm/
 │   └── ollama_client.py     ← async Ollama wrapper + tool-call parser
@@ -81,7 +83,7 @@ local-data-analyst/
 ├── utils/
 │   ├── intent_classifier.py ← regex-based pre-routing
 │   ├── logger.py            ← Rich-based logger
-│   └── metrics.py           ← in-process latency + usage metrics (NEW)
+│   └── metrics.py           ← in-process latency + usage metrics
 │
 ├── data/
 │   ├── chroma_store/        ← ChromaDB persisted here (auto-created)
@@ -90,9 +92,8 @@ local-data-analyst/
 │
 └── tests/
     ├── test_tools.py
-    ├── test_ollama_client.py
-    ├── test_additions.py    ← tests for metrics, ingest, eval (NEW)
-    └── eval_suite.py        ← integration eval pipeline (NEW)
+    ├── test_additions.py    ← tests for metrics, ingest, eval
+    └── eval_suite.py        ← integration eval pipeline
 ```
 
 ---
@@ -226,7 +227,7 @@ python ingest.py ~/data/ --dry-run
 # List what is stored
 python ingest.py --list
 
-# Clear the store
+# Remove ingested documents (conversation memory is kept)
 python ingest.py --clear
 ```
 
@@ -244,7 +245,7 @@ The agent will call `vector_search` to retrieve relevant chunks before answering
 
 ```bash
 # Unit tests (no Ollama required)
-pytest tests/test_tools.py tests/test_ollama_client.py tests/test_additions.py -v
+pytest tests/test_tools.py tests/test_additions.py -v
 
 # Integration eval (requires Ollama running)
 python tests/eval_suite.py
@@ -262,6 +263,26 @@ python tests/eval_suite.py --cases E01 E02 E05
 The eval suite scores each of 10 fixed queries on:
 - **Tool accuracy** (60%) — were the expected tools called?
 - **Keyword coverage** (40%) — does the response contain expected terms?
+
+---
+
+## Code Execution Safety
+
+`code_exec` runs LLM-generated Python, so it is isolated as far as is practical
+without an OS-level sandbox:
+
+- **Separate process with a timeout**: each snippet runs in its own
+  `python` subprocess and is killed when the timeout expires.
+- **No secrets**: the subprocess receives an allow-listed environment
+  (`PATH`, `HOME`, locale and a few OS variables), so API keys and tokens
+  from the agent's environment are not visible to executed code.
+- **Network guard**: a preamble disables Python-level socket connections
+  and DNS lookups, so accidental network calls fail with `PermissionError`.
+
+This is **not** a security boundary. Determined code can bypass the network
+guard and can read any file the agent user can read. For untrusted users,
+run the agent in the provided Docker container (or another OS-level sandbox
+such as gVisor or a locked-down container with `--network none`).
 
 ---
 
@@ -317,3 +338,9 @@ After initial setup, the agent runs **fully offline**:
 | ChromaDB | ✅ Local file store |
 | web_scrape tool | ⚠️ Requires internet (by design) |
 | All other tools | ✅ Local only |
+
+---
+
+## License
+
+MIT, see [LICENSE](LICENSE).

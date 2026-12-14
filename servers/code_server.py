@@ -2,8 +2,15 @@
 servers/code_server.py
 
 MCP server exposing: code_exec
-Executes Python code in a sandboxed subprocess with timeout.
-No network calls are allowed inside the sandbox.
+Executes LLM-generated Python code in a separate subprocess with a timeout.
+
+Isolation is best-effort, NOT a security boundary:
+  - the subprocess gets a minimal allow-listed environment, so API keys and
+    other secrets from the parent process are not visible to it;
+  - a preamble blocks outbound sockets at the Python level, which stops
+    accidental network calls but not deliberate circumvention.
+For untrusted input, run the agent inside the provided Docker container
+(or another OS-level sandbox) as well.
 Transport: stdio
 """
 from __future__ import annotations
@@ -32,9 +39,16 @@ _SANDBOX_PACKAGES = [
     "pathlib", "collections", "itertools", "functools",
 ]
 
-# PATCH 4 — resolve the real temp dir once at import time so both the
+# resolve the real temp dir once at import time so both the
 # env-var overrides and the injected preamble agree on the same path.
 _TMP_DIR = tempfile.gettempdir()
+
+# Only these variables are copied from the parent environment. Everything
+# else (API keys, tokens, cloud credentials) is withheld from executed code.
+_SANDBOX_ENV_ALLOWLIST = (
+    "PATH", "HOME", "LANG", "LC_ALL", "PYTHONPATH", "VIRTUAL_ENV",
+    "SYSTEMROOT", "WINDIR", "USERPROFILE", "APPDATA", "LOCALAPPDATA",  # Windows
+)
 
 _SANDBOX_ENV_OVERRIDES: dict[str, str] = {
     "MPLBACKEND": "Agg",           # headless matplotlib
@@ -45,7 +59,7 @@ _SANDBOX_ENV_OVERRIDES: dict[str, str] = {
     "https_proxy": "",
     "HTTP_PROXY": "",
     "HTTPS_PROXY": "",
-    # PATCH 4 — make sure the subprocess sees the real temp dir on every OS
+    # make sure the subprocess sees the real temp dir on every OS
     # (critical on Windows where /tmp does not exist)
     "TMPDIR": _TMP_DIR,
     "TEMP":   _TMP_DIR,
@@ -54,17 +68,30 @@ _SANDBOX_ENV_OVERRIDES: dict[str, str] = {
 
 
 
-# PATCH 3 — inject matplotlib Agg backend explicitly in code, not just
+# inject matplotlib Agg backend explicitly in code, not just
 # via the env var.  The env var alone is sometimes ignored when the
 # backend has already been loaded by a previous import in the same
 # interpreter session.  This must come BEFORE any `import matplotlib`
 # in user code.
+_NETWORK_GUARD_PREAMBLE = """\
+import socket as _socket
+
+def _blocked(*_args, **_kwargs):
+    raise PermissionError("Network access is disabled in code_exec.")
+
+_socket.socket.connect = _blocked
+_socket.socket.connect_ex = _blocked
+_socket.create_connection = _blocked
+_socket.getaddrinfo = _blocked
+del _socket, _blocked
+"""
+
 _MATPLOTLIB_PREAMBLE = """\
 import matplotlib
 matplotlib.use('Agg')
 """
 
-# PATCH 4 — inject the platform-correct temp directory as _TMP_DIR so
+# inject the platform-correct temp directory as _TMP_DIR so
 # that LLM-generated code can write to it without hard-coding /tmp
 # (which does not exist on Windows).  We also monkey-patch the string
 # "/tmp" → real temp dir for the common case where the LLM hard-codes
@@ -157,13 +184,13 @@ async def list_tools() -> list[Tool]:
         Tool(
             name="code_exec",
             description=(
-                "Execute a Python code snippet in a sandboxed subprocess. "
+                "Execute a Python code snippet in an isolated subprocess. "
                 "Available libraries: pandas, numpy, matplotlib, duckdb. "
                 "Network access is blocked. Returns stdout, stderr, exit_code. "
-                # PATCH 3 — tell the LLM it does NOT need to set the backend itself
+                # tell the LLM it does NOT need to set the backend itself
                 "matplotlib Agg backend is already configured; do NOT call "
                 "matplotlib.use() yourself. "
-                # PATCH 4 — tell the LLM to use /tmp which will be redirected
+                # tell the LLM to use /tmp which will be redirected
                 "Save plots with plt.savefig('/tmp/<name>.png'). "
                 "To confirm the file was saved, add print(os.path.exists('/tmp/<name>.png')) "
                 "at the end of the same script. Never use pdf_read to check for image files."
@@ -172,7 +199,7 @@ async def list_tools() -> list[Tool]:
                 "type": "object",
                 "properties": {
                     "code": {"type": "string"},
-                    # PATCH 5 — raise the default from 15 s to 60 s
+                    # raise the default from 15 s to 60 s
                     "timeout_seconds": {"type": "integer", "default": 60},
                 },
                 "required": ["code"],
@@ -188,14 +215,16 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
 
     code: str = _sanitize_code(arguments["code"])
 
-    # PATCH 5 — floor the timeout at 60 s so a misconfigured cfg or a
+    # floor the timeout at 60 s so a misconfigured cfg or a
     # LLM that forgets to pass timeout_seconds never falls back to 15 s.
     timeout: int = max(60, int(arguments.get("timeout_seconds", cfg.CODE_EXEC_TIMEOUT_SECONDS)))
 
-    # PATCH 3 + 4 — assemble full code: security preamble → matplotlib
+    # assemble full code: security preamble → matplotlib
     # backend fix → /tmp path redirect → user code.
     full_code = (
-        _MATPLOTLIB_PREAMBLE
+        _NETWORK_GUARD_PREAMBLE
+        + "\n"
+        + _MATPLOTLIB_PREAMBLE
         + "\n"
         + _build_path_preamble(_TMP_DIR)
         + "\n"
@@ -209,12 +238,15 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
         tmp_path = tmp.name
 
     # Build sandbox environment
-    sandbox_env = {**os.environ, **_SANDBOX_ENV_OVERRIDES}
+    sandbox_env = {
+        k: v for k, v in os.environ.items() if k in _SANDBOX_ENV_ALLOWLIST
+    }
+    sandbox_env.update(_SANDBOX_ENV_OVERRIDES)
 
     try:
         proc = await asyncio.create_subprocess_exec(
             sys.executable, tmp_path,
-            stdin=asyncio.subprocess.DEVNULL,   # ← ADD THIS
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=sandbox_env,
@@ -263,7 +295,7 @@ async def _warm_imports() -> None:
     warmup = "import numpy; import matplotlib; import pandas; print('warm')"
     proc = await asyncio.create_subprocess_exec(
         sys.executable, "-c", warmup,
-        stdin=asyncio.subprocess.DEVNULL,   # ← ADD THIS
+        stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
