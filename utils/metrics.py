@@ -82,6 +82,7 @@ class MetricsStore:
 
     def record_tool_call(self) -> None:
         self.total_tool_calls += 1
+        self._save()
 
     def record_error(self) -> None:
         self.errors += 1
